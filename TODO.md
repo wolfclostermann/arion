@@ -23,6 +23,10 @@
           or SQLite via `rusqlite`)
         - Optionally write genre back to file tags with `lofty` (opt-in)
         - Also pulls corrected artist/title/album — helps fix the "Unknown Artist" files
+        - AcoustID → MusicBrainz is the right stack: fingerprints already computed,
+          free API, no OAuth, covers genre + full tag correction in one flow.
+          POST fingerprint + duration to api.acoustid.org, get MB Recording ID,
+          then GET musicbrainz.org/ws/2/recording/{id}?inc=genres+tags for genre.
 
 ## Report / UX
 - [ ] The JSON `needs_review` list has 2,760 entries on the test library, mostly just
