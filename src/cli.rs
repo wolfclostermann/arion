@@ -45,7 +45,9 @@ pub struct Args {
     pub fs: TargetFs,
 
     /// Similarity threshold for duplicate detection (0.0–1.0).
-    #[arg(long, value_name = "THRESHOLD", default_value_t = 0.90)]
+    /// Uses Chromaprint segment matching: 0.65 catches different encodes/rips
+    /// of the same master; raise toward 1.0 for stricter exact-copy detection.
+    #[arg(long, value_name = "THRESHOLD", default_value_t = 0.65)]
     pub threshold: f32,
 
     /// Write a JSON report to this path after completion.
