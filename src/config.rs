@@ -19,6 +19,19 @@ pub struct Config {
     pub threshold: f32,
     pub report: Option<PathBuf>,
     pub verbose: bool,
+    pub analyse_bpm: bool,
+    pub write_tags: bool,
+    pub bpm_test: bool,
+    pub acoustid_key: Option<String>,
+    /// Look up genre + subgenre via AcoustID → MusicBrainz.
+    pub lookup_genre: bool,
+    /// Number of folder levels for genre-based layouts (1 = genre only, 2 = genre/subgenre, …).
+    pub genre_depth: u8,
+    /// Resolved path to a Traktor collection.nml (explicit or auto-detected).
+    pub traktor_library: Option<PathBuf>,
+    /// When true, stop after tag enrichment (BPM / genre) and skip dedup + organise.
+    /// Used by the interactive UI for standalone tag-enrichment runs.
+    pub skip_organise: bool,
 }
 
 impl Config {
@@ -83,6 +96,14 @@ impl Config {
             threshold: args.threshold.clamp(0.0, 1.0),
             report: args.report,
             verbose: args.verbose,
+            analyse_bpm: args.analyse_bpm || args.bpm_test,
+            write_tags: args.write_tags,
+            bpm_test: args.bpm_test,
+            acoustid_key: args.acoustid_key,
+            lookup_genre: args.lookup_genre,
+            genre_depth: args.genre_depth.max(1),
+            traktor_library: args.traktor_library,
+            skip_organise: false,
         })
     }
 }

@@ -17,7 +17,8 @@ use clap::{Parser, ValueEnum};
 #[command(name = "arion", version, about, long_about = None)]
 pub struct Args {
     /// One or more input paths (files or directories) to scan.
-    #[arg(required = true, value_name = "INPUT")]
+    /// If omitted, the interactive UI is launched.
+    #[arg(value_name = "INPUT")]
     pub inputs: Vec<PathBuf>,
 
     /// Destination directory for organised output.
@@ -53,6 +54,50 @@ pub struct Args {
     /// Write a JSON report to this path after completion.
     #[arg(long, value_name = "FILE")]
     pub report: Option<PathBuf>,
+
+    /// Analyse audio to detect BPM for tracks that are missing a BPM tag.
+    /// Adds a second decode pass per file; expect roughly 2× scan time.
+    #[arg(long)]
+    pub analyse_bpm: bool,
+
+    /// Write computed BPM values back into each file's tags.
+    /// Only takes effect when combined with --analyse-bpm.
+    /// This modifies the original files in-place.
+    #[arg(long)]
+    pub write_tags: bool,
+
+    /// Run BPM test mode: detect BPM on every file, compare against existing
+    /// tags, and print an accuracy report.  Exits after the report — the
+    /// organise phase is skipped.  Implies --analyse-bpm.
+    #[arg(long)]
+    pub bpm_test: bool,
+
+    /// AcoustID API key.  Required for --lookup-genre and for --bpm-test genre
+    /// enrichment.  Free keys at https://acoustid.org/login.
+    #[arg(long, value_name = "KEY")]
+    pub acoustid_key: Option<String>,
+
+    /// Look up genre and subgenre via AcoustID + MusicBrainz for tracks that
+    /// are missing a genre tag.  Requires --acoustid-key.  Results are cached
+    /// at ~/.cache/arion/genre_cache.json to avoid repeat queries.
+    #[arg(long)]
+    pub lookup_genre: bool,
+
+    /// Number of genre folder levels to create in genre-based layouts
+    /// (--layout genre-bpm or playlist).
+    ///
+    ///   1 (default): Genre/files
+    ///   2:           Genre/Subgenre/files
+    ///   3:           Genre/Subgenre/SubSubgenre/files
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub genre_depth: u8,
+
+    /// Path to a Traktor `collection.nml` file.  Traktor's beat-grid BPMs are
+    /// used as the primary source of truth in --bpm-test, and as the preferred
+    /// BPM source (skipping audio detection) in --analyse-bpm.
+    /// If omitted, arion searches ~/Documents/Native Instruments/ automatically.
+    #[arg(long, value_name = "FILE")]
+    pub traktor_library: Option<PathBuf>,
 
     /// Enable verbose logging.
     #[arg(short, long)]

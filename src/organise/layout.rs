@@ -11,6 +11,7 @@ pub fn destination_path(
     naming: &NamingStrategy,
     fs: &TargetFs,
     output_root: &Path,
+    genre_depth: u8,
 ) -> PathBuf {
     let ext = file
         .media
@@ -23,7 +24,7 @@ pub fn destination_path(
     let stem = build_stem(&file.media, &file.meta, naming, fs);
     let filename = format!("{}.{}", stem, ext);
 
-    let dir = layout_dir(file, preset, fs);
+    let dir = layout_dir(file, preset, fs, genre_depth);
     output_root.join(dir).join(filename)
 }
 
@@ -34,7 +35,7 @@ pub fn cdg_destination_path(audio_dst: &Path) -> PathBuf {
 }
 
 /// Compute the directory components for a given layout preset.
-fn layout_dir(file: &EnrichedFile, preset: &LayoutPreset, fs: &TargetFs) -> PathBuf {
+fn layout_dir(file: &EnrichedFile, preset: &LayoutPreset, fs: &TargetFs, genre_depth: u8) -> PathBuf {
     let meta = &file.meta;
 
     match preset {
@@ -53,14 +54,19 @@ fn layout_dir(file: &EnrichedFile, preset: &LayoutPreset, fs: &TargetFs) -> Path
         }
 
         LayoutPreset::GenreBpm => {
-            let genre = sanitise_component(meta.genre_or_unknown(), fs);
             let bpm = sanitise_component(&meta.bpm_bucket(), fs);
-            PathBuf::from(genre).join(bpm)
+            meta.genre_folder_parts(genre_depth)
+                .iter()
+                .map(|p| sanitise_component(p, fs))
+                .fold(PathBuf::new(), |acc, p| acc.join(p))
+                .join(bpm)
         }
 
         LayoutPreset::Playlist => {
-            let genre = sanitise_component(meta.genre_or_unknown(), fs);
-            PathBuf::from(genre)
+            meta.genre_folder_parts(genre_depth)
+                .iter()
+                .map(|p| sanitise_component(p, fs))
+                .fold(PathBuf::new(), |acc, p| acc.join(p))
         }
     }
 }

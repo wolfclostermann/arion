@@ -63,6 +63,7 @@ pub fn build_plan(report: &DedupReport, config: &Config) -> Vec<OutputOp> {
             &config.naming,
             &config.fs,
             &config.output,
+            config.genre_depth,
         );
         for dup in &group.duplicates {
             ops.push(OutputOp::SkipDuplicate {
@@ -78,7 +79,7 @@ pub fn build_plan(report: &DedupReport, config: &Config) -> Vec<OutputOp> {
 fn emit_ops(file: &EnrichedFile, config: &Config, ops: &mut Vec<OutputOp>) {
     // ZIPs handled as atomic files — skip CDG logic.
     if file.media.kind == MediaKind::KaraokeZip {
-        let dst = layout::destination_path(file, &config.layout, &config.naming, &config.fs, &config.output);
+        let dst = layout::destination_path(file, &config.layout, &config.naming, &config.fs, &config.output, config.genre_depth);
         ops.push(make_op(&config.op_mode, file.media.path.clone(), dst));
         return;
     }
@@ -94,6 +95,7 @@ fn emit_ops(file: &EnrichedFile, config: &Config, ops: &mut Vec<OutputOp>) {
         &config.naming,
         &config.fs,
         &config.output,
+        config.genre_depth,
     );
     ops.push(make_op(&config.op_mode, file.media.path.clone(), audio_dst.clone()));
 

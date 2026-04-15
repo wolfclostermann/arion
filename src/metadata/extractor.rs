@@ -59,6 +59,7 @@ pub fn read_metadata(path: &Path) -> TrackMeta {
         album,
         album_artist,
         genre,
+        subgenres: Vec::new(),
         remixer,
         composer,
         bpm,

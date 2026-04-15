@@ -16,7 +16,14 @@ pub struct TrackMeta {
     /// Album-level artist (TPE2 / aART / ALBUMARTIST) — used when artist is
     /// "Various Artists" etc.
     pub album_artist: Option<String>,
+    /// Full genre tag value, e.g. `"Drum And Bass - Liquid, Neurofunk"`.
+    /// Populated from existing tags or written by the genre lookup phase.
     pub genre: Option<String>,
+    /// Subgenres in descending vote order, populated by the genre lookup phase.
+    /// Not stored in tags directly — they are encoded into `genre` via
+    /// `GenreInfo::tag_value()`.
+    #[serde(default)]
+    pub subgenres: Vec<String>,
     /// Remixer / interpreted-by (TPE4).  May or may not be embedded in the
     /// title string already.
     pub remixer: Option<String>,
@@ -64,9 +71,42 @@ impl TrackMeta {
         }
     }
 
-    /// Returns the genre or a fallback string.
+    /// Returns the full genre tag value or a fallback string.
     pub fn genre_or_unknown(&self) -> &str {
         self.genre.as_deref().unwrap_or("Unknown Genre")
+    }
+
+    /// Returns only the primary genre name, stripping any ` - Subgenre` suffix.
+    ///
+    /// Use this for folder names so you get `"Drum And Bass"` rather than
+    /// `"Drum And Bass - Liquid, Neurofunk"`.
+    pub fn primary_genre(&self) -> &str {
+        match &self.genre {
+            None => "Unknown Genre",
+            Some(g) => g.split(" - ").next().unwrap_or(g.as_str()),
+        }
+    }
+
+    /// Build a list of folder-name components for genre-based directory layouts.
+    ///
+    /// `depth = 1` → `["Drum And Bass"]`
+    /// `depth = 2` → `["Drum And Bass", "Liquid"]`
+    /// `depth = 3` → `["Drum And Bass", "Liquid", "Neurofunk"]`
+    ///
+    /// Components beyond the available subgenres are filled with
+    /// `"Unknown Subgenre"`.
+    pub fn genre_folder_parts(&self, depth: u8) -> Vec<String> {
+        let depth = depth.max(1) as usize;
+        let mut parts = vec![self.primary_genre().to_owned()];
+        for i in 1..depth {
+            let sub = self
+                .subgenres
+                .get(i - 1)
+                .map(|s| s.as_str())
+                .unwrap_or("Unknown Subgenre");
+            parts.push(sub.to_owned());
+        }
+        parts
     }
 
     /// Returns the artist or a fallback string.

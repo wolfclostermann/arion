@@ -7,26 +7,18 @@
       duration increase, or a secondary artist+title mismatch guard at medium confidence.
 
 ## Metadata enrichment
-- [ ] **BPM analysis** — ~1,400 files in test library are missing BPM tags.
-      Add `--analyse-bpm` flag that decodes audio and runs a beat-detection algorithm
-      (look at `bpm-tools` bindings, or a pure-Rust onset-detection approach).
-      Write the result back to the file's tags (opt-in, requires `--write-tags`).
+- [x] **BPM analysis** — `--analyse-bpm` flag decodes audio and runs onset-envelope
+      + autocorrelation beat detection (pure Rust, no new deps).  Results are stored
+      in `TrackMeta::bpm` so they flow into the organiser and report.
+      `--write-tags` writes the detected BPM back into each file's tags via lofty.
 
-- [ ] **Genre lookup via AcoustID + MusicBrainz** — we already compute Chromaprint
-      fingerprints; submit them to the AcoustID web service (acoustid.org/webservice)
-      to get a MusicBrainz Recording ID, then query the MusicBrainz API for genre
-      tags / folksonomy tags. Needs:
-        - `--acoustid-key <API_KEY>` flag (free key from acoustid.org)
-        - HTTP client crate: `ureq` (sync, lightweight, no async runtime needed)
-        - Rate-limit to 3 req/s per AcoustID ToS
-        - Cache results to avoid re-querying on subsequent runs (simple JSON sidecar
-          or SQLite via `rusqlite`)
-        - Optionally write genre back to file tags with `lofty` (opt-in)
-        - Also pulls corrected artist/title/album — helps fix the "Unknown Artist" files
-        - AcoustID → MusicBrainz is the right stack: fingerprints already computed,
-          free API, no OAuth, covers genre + full tag correction in one flow.
-          POST fingerprint + duration to api.acoustid.org, get MB Recording ID,
-          then GET musicbrainz.org/ws/2/recording/{id}?inc=genres+tags for genre.
+- [x] **Genre lookup via AcoustID + MusicBrainz** — `--lookup-genre` flag submits
+      Chromaprint fingerprints to AcoustID, resolves a MusicBrainz Recording ID,
+      then queries MB for genre + subgenre data.
+        - GENRE tag written as `"Drum And Bass - Liquid, Neurofunk"` (opt-in via `--write-tags`)
+        - `--genre-depth N` controls folder depth in genre-based layouts (1 = Genre/, 2 = Genre/Subgenre/)
+        - Results cached at `~/.cache/arion/genre_cache.json` keyed by MBID
+        - Rate-limited: 400 ms after AcoustID, 1 100 ms after MusicBrainz
 
 ## Report / UX
 - [ ] The JSON `needs_review` list has 2,760 entries on the test library, mostly just

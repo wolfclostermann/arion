@@ -64,5 +64,11 @@ unicode-normalization = "0.1"
 # Cross-device move detection
 libc = "0.2"
 
+# Synchronous HTTP client for AcoustID / MusicBrainz lookups
+ureq = { version = "2", features = ["json"] }
+
+# Streaming XML parser for Traktor collection.nml
+quick-xml = "0.36"
+
 [dev-dependencies]
 tempfile = "3"

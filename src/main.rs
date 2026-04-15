@@ -1,13 +1,16 @@
+mod bpm;
 mod cli;
 mod config;
 mod dedup;
 mod error;
 mod fingerprint;
+mod genre;
 mod metadata;
 mod organise;
 mod output;
 mod report;
 mod scan;
+mod ui;
 
 use anyhow::Result;
 use clap::Parser;
@@ -15,11 +18,17 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use tracing::info;
 
+use crate::bpm::acoustid::acoustid_lookup;
+use crate::bpm::tester::{print_report, run_bpm_test};
+use crate::bpm::traktor::{find_traktor_library, load_traktor_library};
+use crate::bpm::{analyse_bpm, write_bpm_tag};
 use crate::cli::Args;
 use crate::config::Config;
 use crate::dedup::comparator::find_duplicates;
 use crate::dedup::EnrichedFile;
-use crate::fingerprint::fingerprint_file;
+use crate::fingerprint::{fingerprint_file, Fingerprint};
+use crate::genre::cache::{default_cache_path, GenreCache};
+use crate::genre::{musicbrainz_genres, write_genre_tag, GenreInfo};
 use crate::metadata::read_metadata;
 use crate::organise::build_plan;
 use crate::output::execute_plan;
@@ -30,7 +39,16 @@ use crate::scan::scan_paths;
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    // Initialise tracing.
+    // No input paths and not in BPM-test mode → launch interactive UI.
+    if args.inputs.is_empty() && !args.bpm_test {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("warn"))
+            .with_writer(std::io::stderr)
+            .init();
+        return ui::run_ui();
+    }
+
+    // ── CLI mode ─────────────────────────────────────────────────────────────
     let log_level = if args.verbose { "debug" } else { "warn" };
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -46,11 +64,47 @@ fn main() -> Result<()> {
     info!("Layout: {:?}", config.layout);
     info!("Mode:   {}", config.op_mode.label());
 
+    run_pipeline(config)
+}
+
+/// Execute the full scan → enrich → dedup → organise pipeline.
+///
+/// When `config.skip_organise` is true, stops after tag enrichment (BPM /
+/// genre) without running deduplication or the output phase.
+pub fn run_pipeline(config: Config) -> Result<()> {
     // ── Phase 1: Scan ────────────────────────────────────────────────────────
     eprintln!("Scanning input paths…");
     let files = scan_paths(&config.inputs)?;
     let files_scanned = files.len();
     eprintln!("  Found {} files.", files_scanned);
+
+    // ── Phase 1b: Load Traktor library (if available) ────────────────────────
+    let traktor_library_path = config.traktor_library.clone().or_else(|| {
+        if config.analyse_bpm || config.bpm_test {
+            find_traktor_library()
+        } else {
+            None
+        }
+    });
+
+    let traktor_bpms = if let Some(ref nml_path) = traktor_library_path {
+        match load_traktor_library(nml_path) {
+            Ok(map) => {
+                eprintln!(
+                    "  Loaded {} BPMs from Traktor library ({}).",
+                    map.len(),
+                    nml_path.display()
+                );
+                map
+            }
+            Err(e) => {
+                eprintln!("  Warning: could not load Traktor library: {e}");
+                std::collections::HashMap::new()
+            }
+        }
+    } else {
+        std::collections::HashMap::new()
+    };
 
     // ── Phase 2: Metadata + Fingerprint (parallel) ───────────────────────────
     let mp = MultiProgress::new();
@@ -62,13 +116,12 @@ fn main() -> Result<()> {
         .unwrap()
         .progress_chars("█▉▊▋▌▍▎▏ "),
     );
-    pb.set_message("Analysing…");
+    pb.set_message(if config.analyse_bpm { "Analysing (+ BPM)…" } else { "Analysing…" });
 
-    let enriched: Vec<EnrichedFile> = files
+    let mut enriched: Vec<EnrichedFile> = files
         .into_par_iter()
         .map(|media| {
-            // CDG sidecars have no audio to fingerprint.
-            let meta = if media.kind == MediaKind::CdgSidecar {
+            let mut meta = if media.kind == MediaKind::CdgSidecar {
                 metadata::TrackMeta::from_filename(&media.path)
             } else {
                 read_metadata(&media.path)
@@ -82,16 +135,160 @@ fn main() -> Result<()> {
                 fingerprint_file(&media.path, meta.duration_secs).ok()
             };
 
-            pb.inc(1);
-            EnrichedFile {
-                media,
-                meta,
-                fingerprint: fp,
+            if config.analyse_bpm
+                && !config.bpm_test
+                && media.kind != MediaKind::CdgSidecar
+                && media.kind != MediaKind::KaraokeVideo
+            {
+                if let Some(&traktor_bpm) = traktor_bpms.get(&media.path) {
+                    meta.bpm = Some(traktor_bpm);
+                } else if meta.bpm.is_none() {
+                    if let Some(detected) = analyse_bpm(&media.path) {
+                        if config.write_tags {
+                            if let Err(e) = write_bpm_tag(&media.path, detected) {
+                                tracing::warn!(
+                                    "Failed to write BPM tag to {}: {e}",
+                                    media.path.display()
+                                );
+                            }
+                        }
+                        meta.bpm = Some(detected);
+                    }
+                }
             }
+
+            pb.inc(1);
+            EnrichedFile { media, meta, fingerprint: fp }
         })
         .collect();
 
     pb.finish_with_message("Analysis complete.");
+
+    if config.analyse_bpm {
+        let filled = enriched.iter().filter(|f| f.meta.bpm.is_some()).count();
+        eprintln!("  BPM present for {}/{} file(s).", filled, enriched.len());
+    }
+
+    // ── Phase 2.5: Genre lookup (sequential, rate-limited) ───────────────────
+    if config.lookup_genre {
+        let cache_path = default_cache_path();
+        let mut cache = GenreCache::load(&cache_path);
+
+        if config.acoustid_key.is_none() {
+            eprintln!(
+                "  Note: AcoustID key not configured — \
+                 fingerprint-based genre lookup skipped. \
+                 Set --acoustid-key to enable it."
+            );
+        }
+
+        let candidates: Vec<usize> = enriched
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                f.meta.genre.is_none()
+                    && matches!(f.fingerprint, Some(Fingerprint::Chromaprint(_)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if config.acoustid_key.is_some() {
+            eprintln!(
+                "Looking up genre for {}/{} file(s) missing a genre tag…",
+                candidates.len(),
+                enriched.len()
+            );
+        }
+
+        let mut looked_up = 0usize;
+        let mut cache_hits = 0usize;
+        let mut not_found = 0usize;
+
+        if let Some(api_key) = &config.acoustid_key {
+            for idx in candidates {
+                let fp = match &enriched[idx].fingerprint {
+                    Some(Fingerprint::Chromaprint(v)) => v.clone(),
+                    _ => continue,
+                };
+                let duration = enriched[idx].meta.duration_secs;
+                let path = enriched[idx].media.path.clone();
+
+                let mbid = acoustid_lookup(&fp, duration, api_key);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+
+                let genre_info: Option<GenreInfo> = match mbid {
+                    None => { not_found += 1; None }
+                    Some(ref id) => {
+                        if let Some(cached) = cache.get(id) {
+                            cache_hits += 1;
+                            Some(cached.clone())
+                        } else {
+                            let info = musicbrainz_genres(id);
+                            std::thread::sleep(std::time::Duration::from_millis(1_100));
+                            if let Some(ref i) = info {
+                                cache.insert(id.clone(), i.clone());
+                                looked_up += 1;
+                            } else {
+                                not_found += 1;
+                            }
+                            info
+                        }
+                    }
+                };
+
+                if let Some(info) = genre_info {
+                    let tag_value = info.tag_value();
+                    enriched[idx].meta.genre = Some(tag_value.clone());
+                    enriched[idx].meta.subgenres = info.subgenres.clone();
+
+                    if config.write_tags {
+                        if let Err(e) = write_genre_tag(&path, &tag_value) {
+                            tracing::warn!(
+                                "Failed to write genre tag to {}: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Err(e) = cache.save(&cache_path) {
+                tracing::warn!("Could not save genre cache: {e}");
+            }
+
+            let filled = enriched.iter().filter(|f| f.meta.genre.is_some()).count();
+            eprintln!(
+                "  Genre present for {}/{} file(s)  \
+                 ({looked_up} looked up, {cache_hits} from cache, {not_found} not found).",
+                filled,
+                enriched.len(),
+            );
+        }
+    }
+
+    // ── BPM test mode (early exit) ────────────────────────────────────────────
+    if config.bpm_test {
+        let entries = run_bpm_test(&enriched, &traktor_bpms, config.acoustid_key.as_deref());
+        print_report(&entries);
+        return Ok(());
+    }
+
+    // ── Tag-only mode (early exit) ────────────────────────────────────────────
+    if config.skip_organise {
+        let bpm_filled = enriched.iter().filter(|f| f.meta.bpm.is_some()).count();
+        let genre_filled = enriched.iter().filter(|f| f.meta.genre.is_some()).count();
+        eprintln!("\n  Files processed:  {}", enriched.len());
+        if config.analyse_bpm {
+            eprintln!("  BPM present:      {}/{}", bpm_filled, enriched.len());
+        }
+        if config.lookup_genre {
+            eprintln!("  Genre present:    {}/{}", genre_filled, enriched.len());
+        }
+        if config.write_tags {
+            eprintln!("  Tags written to original files.");
+        }
+        return Ok(());
+    }
 
     // ── Phase 3: Deduplication ───────────────────────────────────────────────
     eprintln!("Finding duplicates…");
