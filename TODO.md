@@ -7,6 +7,15 @@
       duration increase, or a secondary artist+title mismatch guard at medium confidence.
 
 ## Metadata enrichment
+- [ ] **AcoustID fingerprint encoding is broken** — the custom `encode_fingerprint`
+      implementation in `src/bpm/acoustid.rs` produces fingerprints that AcoustID
+      rejects with HTTP 400 "invalid fingerprint".  The hand-rolled Chromaprint
+      bit-packing (XOR-delta + exception-aware 3-bit coder + base64url) does not
+      match what the API expects.  Fix: use `rusty-chromaprint`'s own serialisation
+      (if exposed) or call the reference `fpcalc` tool for encoding, rather than
+      reimplementing the compressor from scratch.  Genre lookup currently falls back
+      to MusicBrainz text search, which works but is less accurate.
+
 - [x] **BPM analysis** — `--analyse-bpm` flag decodes audio and runs onset-envelope
       + autocorrelation beat detection (pure Rust, no new deps).  Results are stored
       in `TrackMeta::bpm` so they flow into the organiser and report.

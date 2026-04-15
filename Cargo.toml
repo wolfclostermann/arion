@@ -70,5 +70,8 @@ ureq = { version = "2", features = ["json"] }
 # Streaming XML parser for Traktor collection.nml
 quick-xml = "0.36"
 
+# Config file parsing (~/.config/arion/config.toml)
+toml = { version = "0.8", features = ["parse"] }
+
 [dev-dependencies]
 tempfile = "3"

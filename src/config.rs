@@ -2,8 +2,41 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 use inquire::{Confirm, Select, Text};
+use serde::Deserialize;
 
 use crate::cli::{Args, LayoutPreset, NamingStrategy, OpMode, TargetFs, ZipMode};
+
+/// Optional persistent settings read from `~/.config/arion/config.toml`.
+///
+/// All fields are optional — the file need not exist, and missing keys are
+/// simply left as `None`.  CLI flags always take precedence.
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    acoustid_key: Option<String>,
+}
+
+impl FileConfig {
+    fn load() -> Self {
+        let Some(mut path) = dirs_next() else { return Self::default() };
+        path.push("arion");
+        path.push("config.toml");
+        let Ok(text) = std::fs::read_to_string(&path) else { return Self::default() };
+        toml::from_str(&text).unwrap_or_default()
+    }
+}
+
+/// Returns `~/.config` on all platforms, or `None` if it can't be determined.
+fn dirs_next() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| {
+                let mut p = PathBuf::from(h);
+                p.push(".config");
+                p
+            })
+        })
+}
 
 /// Fully-resolved runtime configuration, assembled from CLI args and (if
 /// --interactive) from interactive prompts.
@@ -36,6 +69,11 @@ pub struct Config {
 
 impl Config {
     pub fn resolve(args: Args) -> Result<Self> {
+        let file_cfg = FileConfig::load();
+
+        // CLI flag takes precedence; fall back to config file value.
+        let acoustid_key = args.acoustid_key.or(file_cfg.acoustid_key);
+
         let interactive = args.interactive || args.output.is_none() || args.layout.is_none();
 
         let output = match args.output {
@@ -99,7 +137,7 @@ impl Config {
             analyse_bpm: args.analyse_bpm || args.bpm_test,
             write_tags: args.write_tags,
             bpm_test: args.bpm_test,
-            acoustid_key: args.acoustid_key,
+            acoustid_key,
             lookup_genre: args.lookup_genre,
             genre_depth: args.genre_depth.max(1),
             traktor_library: args.traktor_library,
