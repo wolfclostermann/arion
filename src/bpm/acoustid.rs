@@ -171,14 +171,31 @@ pub fn acoustid_lookup(
         urlenc(&encoded),
     );
 
-    let resp: AcoustIdResponse = ureq::post(url)
+    let http_resp = match ureq::post(url)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("User-Agent", concat!("arion/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
         .send_string(&body)
-        .ok()?
-        .into_json()
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            debug!("AcoustID HTTP {code}: {body}");
+            return None;
+        }
+        Err(e) => {
+            debug!("AcoustID request failed: {e}");
+            return None;
+        }
+    };
+
+    let resp: AcoustIdResponse = match http_resp.into_json() {
+        Ok(r) => r,
+        Err(e) => {
+            debug!("AcoustID JSON parse error: {e}");
+            return None;
+        }
+    };
 
     if resp.status != "ok" {
         debug!("AcoustID returned status: {}", resp.status);

@@ -1,6 +1,13 @@
 //! MusicBrainz genre + subgenre lookup.
 //!
-//! Queries `GET /ws/2/recording/{mbid}?inc=genres+tags&fmt=json`.
+//! Two entry points:
+//!
+//! * `musicbrainz_genres(mbid)` — fetch genres for a known Recording ID.
+//!   Queries `GET /ws/2/recording/{mbid}?inc=genres+tags&fmt=json`.
+//!
+//! * `musicbrainz_search(artist, title)` — text-search for a Recording ID
+//!   using artist + title metadata.  No AcoustID key required.
+//!   Queries `GET /ws/2/recording/?query=…&limit=5&fmt=json`.
 //!
 //! Genre strategy:
 //!   - Primary   = MB genre with the highest community-vote count.
@@ -95,4 +102,170 @@ pub fn musicbrainz_genres(mbid: &str) -> Option<GenreInfo> {
     };
 
     Some(GenreInfo { genre: primary, subgenres })
+}
+
+// ── Text search ───────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct MbSearchResponse {
+    recordings: Option<Vec<MbSearchRecording>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbSearchRecording {
+    id: String,
+    score: u32,
+}
+
+/// Search MusicBrainz for candidate Recording IDs matching an artist + title.
+///
+/// Returns MBIDs in preference order (highest-confidence first, deduplicated).
+/// The caller should try each one with `musicbrainz_genres` until it finds
+/// genre data — many MB recordings exist as multiple versions with only one
+/// having community votes attached.
+///
+/// Does **not** require an AcoustID key.
+///
+/// Search strategy (tried in order, candidates accumulated):
+///   1. Full title as stored in the tag.
+///   2. Base title with trailing parenthetical stripped — handles remix/remaster
+///      suffixes like `(Fugitive's 80's Style Remix / Remastered 2013)`.
+///   3. Base title with fuzzy matching (`~`) — catches minor spelling differences.
+pub fn musicbrainz_search(artist: &str, title: &str) -> Vec<String> {
+    // Strip leading track-number prefix ("02. Title" → "Title").
+    let title = title
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(". ")
+        .trim();
+
+    let base_title = strip_parenthetical(title);
+
+    // Build the list of (recording_query, use_fuzzy) attempts.
+    let mut attempts: Vec<(&str, bool)> = Vec::new();
+    attempts.push((title, false));
+    if base_title != title {
+        attempts.push((&base_title, false));
+        attempts.push((&base_title, true));
+    } else {
+        attempts.push((title, true));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates: Vec<String> = Vec::new();
+
+    for (rec_query, fuzzy) in attempts {
+        for mbid in mb_search_once(artist, rec_query, fuzzy) {
+            if seen.insert(mbid.clone()) {
+                candidates.push(mbid);
+            }
+        }
+        if !candidates.is_empty() {
+            // We have results; no need to try fuzzier queries.
+            break;
+        }
+        // Respect MB rate limit between retries.
+        std::thread::sleep(Duration::from_millis(1_100));
+    }
+
+    candidates
+}
+
+/// Strip the first parenthetical (or bracketed) suffix from a title.
+///
+/// `"Jumping All Over The World (Fugitive's 80's Style Remix / Remastered 2013)"`
+/// → `"Jumping All Over The World"`
+///
+/// Only strips a trailing group — mid-title parens are left alone.
+fn strip_parenthetical(title: &str) -> String {
+    // Find the last '(' or '[' that is preceded only by whitespace up to end.
+    let trimmed = title.trim_end();
+    let last_char = trimmed.chars().last();
+    if !matches!(last_char, Some(')') | Some(']')) {
+        return trimmed.to_owned();
+    }
+    let opener = if last_char == Some(')') { '(' } else { '[' };
+    if let Some(pos) = trimmed.rfind(opener) {
+        trimmed[..pos].trim_end().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn mb_search_once(artist: &str, title: &str, fuzzy: bool) -> Vec<String> {
+    // Escape Lucene special characters that would break the query syntax.
+    let esc = |s: &str| -> String {
+        let specials = r#"+-&|!(){}[]^"~*?:\/"#;
+        s.chars()
+            .flat_map(|c| {
+                if specials.contains(c) {
+                    vec!['\\', c]
+                } else {
+                    vec![c]
+                }
+            })
+            .collect()
+    };
+
+    let fuzzy_suffix = if fuzzy { "~" } else { "" };
+    let query = format!(
+        "artist:\"{}\" AND recording:\"{}\"{}",
+        esc(artist),
+        esc(title),
+        fuzzy_suffix,
+    );
+
+    let url = format!(
+        "https://musicbrainz.org/ws/2/recording/?query={}&limit=10&fmt=json",
+        urlencoded(&query),
+    );
+
+    debug!("MB text search (fuzzy={fuzzy}): {url}");
+
+    let resp: MbSearchResponse = match ureq::get(&url)
+        .set(
+            "User-Agent",
+            concat!(
+                "arion/",
+                env!("CARGO_PKG_VERSION"),
+                " ( https://github.com/arion )"
+            ),
+        )
+        .timeout(Duration::from_secs(10))
+        .call()
+    {
+        Ok(r) => match r.into_json() {
+            Ok(j) => j,
+            Err(e) => { debug!("MB search JSON parse error: {e}"); return vec![]; }
+        },
+        Err(e) => { debug!("MB search request failed: {e}"); return vec![]; }
+    };
+
+    let recordings = match resp.recordings {
+        Some(r) => r,
+        None => return vec![],
+    };
+
+    debug!(
+        "MB text search results: {:?}",
+        recordings.iter().map(|r| (&r.id, r.score)).collect::<Vec<_>>()
+    );
+
+    recordings
+        .into_iter()
+        .filter(|r| r.score >= 70)
+        .map(|r| r.id)
+        .collect()
+}
+
+/// Minimal percent-encoding for a query string value.
+fn urlencoded(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }

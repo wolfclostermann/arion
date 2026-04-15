@@ -28,7 +28,7 @@ use crate::dedup::comparator::find_duplicates;
 use crate::dedup::EnrichedFile;
 use crate::fingerprint::{fingerprint_file, Fingerprint};
 use crate::genre::cache::{default_cache_path, GenreCache};
-use crate::genre::{musicbrainz_genres, write_genre_tag, GenreInfo};
+use crate::genre::{musicbrainz_genres, musicbrainz_search, write_genre_tag, GenreInfo};
 use crate::metadata::read_metadata;
 use crate::organise::build_plan;
 use crate::output::execute_plan;
@@ -174,96 +174,128 @@ pub fn run_pipeline(config: Config) -> Result<()> {
         let cache_path = default_cache_path();
         let mut cache = GenreCache::load(&cache_path);
 
-        if config.acoustid_key.is_none() {
-            eprintln!(
-                "  Note: AcoustID key not configured — \
-                 fingerprint-based genre lookup skipped. \
-                 Set --acoustid-key to enable it."
-            );
-        }
-
+        // Candidates: files missing a genre tag that we can attempt to look up.
+        // For AcoustID we need a Chromaprint fingerprint; for the MB text-search
+        // fallback we need at least artist + title metadata.
         let candidates: Vec<usize> = enriched
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                f.meta.genre.is_none()
-                    && matches!(f.fingerprint, Some(Fingerprint::Chromaprint(_)))
+                if f.meta.genre.is_some() {
+                    return false;
+                }
+                // Can use AcoustID path.
+                let has_fp = matches!(f.fingerprint, Some(Fingerprint::Chromaprint(_)));
+                // Can use text-search fallback.
+                let has_meta = f.meta.artist.is_some() && f.meta.title.is_some();
+                has_fp || has_meta
             })
             .map(|(i, _)| i)
             .collect();
 
-        if config.acoustid_key.is_some() {
+        if config.acoustid_key.is_none() {
             eprintln!(
-                "Looking up genre for {}/{} file(s) missing a genre tag…",
-                candidates.len(),
-                enriched.len()
+                "  Note: AcoustID key not configured — \
+                 using MusicBrainz text search as fallback (artist + title). \
+                 Set --acoustid-key for fingerprint-based lookup."
             );
         }
+
+        eprintln!(
+            "Looking up genre for {}/{} file(s) missing a genre tag…",
+            candidates.len(),
+            enriched.len()
+        );
 
         let mut looked_up = 0usize;
         let mut cache_hits = 0usize;
         let mut not_found = 0usize;
 
-        if let Some(api_key) = &config.acoustid_key {
-            for idx in candidates {
-                let fp = match &enriched[idx].fingerprint {
-                    Some(Fingerprint::Chromaprint(v)) => v.clone(),
-                    _ => continue,
-                };
-                let duration = enriched[idx].meta.duration_secs;
-                let path = enriched[idx].media.path.clone();
+        for idx in candidates {
+            let path = enriched[idx].media.path.clone();
+            let duration = enriched[idx].meta.duration_secs;
 
-                let mbid = acoustid_lookup(&fp, duration, api_key);
-                std::thread::sleep(std::time::Duration::from_millis(400));
+            // Step 1: try AcoustID (fingerprint → MBID) if key is available.
+            let mbid_from_acoustid: Option<String> = if let Some(api_key) = &config.acoustid_key {
+                if let Some(Fingerprint::Chromaprint(ref fp)) = enriched[idx].fingerprint {
+                    let id = acoustid_lookup(fp, duration, api_key);
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    id
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-                let genre_info: Option<GenreInfo> = match mbid {
-                    None => { not_found += 1; None }
-                    Some(ref id) => {
-                        if let Some(cached) = cache.get(id) {
-                            cache_hits += 1;
-                            Some(cached.clone())
-                        } else {
-                            let info = musicbrainz_genres(id);
-                            std::thread::sleep(std::time::Duration::from_millis(1_100));
-                            if let Some(ref i) = info {
-                                cache.insert(id.clone(), i.clone());
-                                looked_up += 1;
-                            } else {
-                                not_found += 1;
-                            }
-                            info
-                        }
+            // Step 2: build a list of candidate MBIDs to try.
+            // AcoustID gives a single high-confidence match; MB text search
+            // returns up to 10 candidates in score order.  We try each until
+            // one has genre data, because many recordings exist as multiple
+            // versions with community votes only on a subset.
+            let mbid_candidates: Vec<String> = if let Some(id) = mbid_from_acoustid {
+                vec![id]
+            } else if let (Some(artist), Some(title)) =
+                (&enriched[idx].meta.artist.clone(), &enriched[idx].meta.title.clone())
+            {
+                musicbrainz_search(artist, title)
+            } else {
+                vec![]
+            };
+
+            let genre_info: Option<GenreInfo> = if mbid_candidates.is_empty() {
+                not_found += 1;
+                None
+            } else {
+                let mut found: Option<GenreInfo> = None;
+                for id in &mbid_candidates {
+                    if let Some(cached) = cache.get(id) {
+                        cache_hits += 1;
+                        found = Some(cached.clone());
+                        break;
                     }
-                };
+                    let info = musicbrainz_genres(id);
+                    std::thread::sleep(std::time::Duration::from_millis(1_100));
+                    if let Some(ref i) = info {
+                        cache.insert(id.clone(), i.clone());
+                        looked_up += 1;
+                        found = info;
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    not_found += 1;
+                }
+                found
+            };
 
-                if let Some(info) = genre_info {
-                    let tag_value = info.tag_value();
-                    enriched[idx].meta.genre = Some(tag_value.clone());
-                    enriched[idx].meta.subgenres = info.subgenres.clone();
+            if let Some(info) = genre_info {
+                let tag_value = info.tag_value();
+                enriched[idx].meta.genre = Some(tag_value.clone());
+                enriched[idx].meta.subgenres = info.subgenres.clone();
 
-                    if config.write_tags {
-                        if let Err(e) = write_genre_tag(&path, &tag_value) {
-                            tracing::warn!(
-                                "Failed to write genre tag to {}: {e}",
-                                path.display()
-                            );
-                        }
+                if config.write_tags {
+                    if let Err(e) = write_genre_tag(&path, &tag_value) {
+                        tracing::warn!(
+                            "Failed to write genre tag to {}: {e}",
+                            path.display()
+                        );
                     }
                 }
             }
-
-            if let Err(e) = cache.save(&cache_path) {
-                tracing::warn!("Could not save genre cache: {e}");
-            }
-
-            let filled = enriched.iter().filter(|f| f.meta.genre.is_some()).count();
-            eprintln!(
-                "  Genre present for {}/{} file(s)  \
-                 ({looked_up} looked up, {cache_hits} from cache, {not_found} not found).",
-                filled,
-                enriched.len(),
-            );
         }
+
+        if let Err(e) = cache.save(&cache_path) {
+            tracing::warn!("Could not save genre cache: {e}");
+        }
+
+        let filled = enriched.iter().filter(|f| f.meta.genre.is_some()).count();
+        eprintln!(
+            "  Genre present for {}/{} file(s)  \
+             ({looked_up} looked up, {cache_hits} from cache, {not_found} not found).",
+            filled,
+            enriched.len(),
+        );
     }
 
     // ── BPM test mode (early exit) ────────────────────────────────────────────

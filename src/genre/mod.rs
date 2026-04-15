@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use musicbrainz::musicbrainz_genres;
+pub use musicbrainz::{musicbrainz_genres, musicbrainz_search};
 
 /// Genre + ordered subgenre list for a track.
 #[derive(Debug, Clone, Serialize, Deserialize)]
