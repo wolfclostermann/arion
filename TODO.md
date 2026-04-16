@@ -29,6 +29,20 @@
         - Results cached at `~/.cache/arion/genre_cache.json` keyed by MBID
         - Rate-limited: 400 ms after AcoustID, 1 100 ms after MusicBrainz
 
+- [ ] **Last.fm as a third genre source** — after AcoustID → MusicBrainz, fall back
+      to Last.fm `track.getTopTags` using artist + title.  Findings from manual testing:
+        - Look up by MBID is unreliable: Last.fm stores its own divergent MBIDs that
+          don't match MusicBrainz canonical IDs, so MBID-based lookups silently miss.
+        - Title normalisation needed: Last.fm uses `Hey Now - Arty Remix` (dash) where
+          files/MB use `Hey Now (Arty Remix)` (parentheses).  Need the same
+          strip-parenthetical + dash-variant retry logic as the MB text-search path.
+        - API vs page discrepancy: `track.getTopTags` can return empty even when tags
+          are visible on the Last.fm web page (confirmed for London Grammar - Hey Now
+          Arty Remix).  Root cause unknown — possibly a Last.fm sync lag or API bug.
+          Scraping the page works but is fragile.  May need to file a Last.fm API bug
+          report or accept reduced coverage for affected tracks.
+        - API key stored in `~/.config/arion/config.toml` as `lastfm_key`.
+
 ## Report / UX
 - [ ] The JSON `needs_review` list has 2,760 entries on the test library, mostly just
       missing BPM or genre. Consider splitting into severity tiers:
