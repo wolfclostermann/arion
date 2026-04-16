@@ -29,6 +29,18 @@
         - Results cached at `~/.cache/arion/genre_cache.json` keyed by MBID
         - Rate-limited: 400 ms after AcoustID, 1 100 ms after MusicBrainz
 
+- [ ] **Reconsider the entire online-service genre detection approach** — querying
+      AcoustID, MusicBrainz, and Last.fm in sequence is fragile: sparse community
+      data, API/page discrepancies, MBID drift between services, title normalisation
+      edge cases, and strict rate limits all compound.  A local audio-analysis
+      approach is likely more reliable and faster for large libraries.
+      **Suggested alternative**: adopt or reimplement the logic from
+      https://github.com/WB2024/Essentia-to-Metadata, which uses the Essentia
+      audio analysis library to classify genre directly from the audio signal.
+      This would remove the dependency on external APIs entirely and work
+      offline.  Keep the MusicBrainz text-search path as a supplementary
+      source for tracks where Essentia confidence is low.
+
 - [ ] **Last.fm as a third genre source** — after AcoustID → MusicBrainz, fall back
       to Last.fm `track.getTopTags` using artist + title.  Findings from manual testing:
         - Look up by MBID is unreliable: Last.fm stores its own divergent MBIDs that
